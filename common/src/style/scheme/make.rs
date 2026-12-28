@@ -1,67 +1,32 @@
-//! The Caelestia style's colours from the wallpaper (Material You). Any program showing the style makes them, so they
-//! work without the bar. They have their own per-user files, so colors.txt is never touched.
+//! Making the Caelestia colours from the wallpaper (feature `caelestia`, for the programs that generate them).
 
-use super::{Style, caelestia_ini, palette::parse_colors, write_atomic_bytes};
+use super::{COLORS, env_file, invalidate, is_light, read_colors};
+use crate::style::{Style, caelestia_ini, write_atomic_bytes};
 use material_colors::{color::Rgb, quantize::{Quantizer, QuantizerCelebi}, score::Score, theme::ThemeBuilder};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, Once, atomic::{AtomicBool, Ordering::Relaxed}};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows_sys::Win32::Graphics::GdiPlus as gp;
-use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETDESKWALLPAPER, SystemParametersInfoW};
 
-const COLORS: &str = "caelestia-colors.txt";
 const STAMP: &str = "caelestia-wallpaper.txt";
-
-static KEPT: Mutex<Option<(Instant, [u32; 8])>> = Mutex::new(None);
-
-fn env_file(var: &str, rest: &str) -> Option<PathBuf> {
-    std::env::var_os(var).map(|d| PathBuf::from(d).join(rest))
-}
-
-fn read_colors() -> [u32; 8] {
-    parse_colors(&env_file("LOCALAPPDATA", COLORS).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default())
-}
-
-fn is_light(bg: u32) -> bool {
-    bg != u32::MAX && (bg & 255) + ((bg >> 8) & 255) + ((bg >> 16) & 255) > 382
-}
-
-/// The saved colours (COLORREF, u32::MAX = none), read again after a second or a `reload`.
-pub(super) fn colors() -> [u32; 8] {
-    watch();
-    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, c)) = *kept {
-        if at.elapsed().as_millis() < 1000 { return c; }
-    }
-    let c = read_colors();
-    *kept = Some((Instant::now(), c));
-    c
-}
-
-pub(super) fn light() -> bool {
-    is_light(colors()[0])
-}
-
-pub(super) fn invalidate() {
-    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
 
 /// The first call makes the colours at once, so the first paint has them. A thread then follows the wallpaper and
 /// `mode=`, and tells every WinRust window when the colours change.
-fn watch() {
+pub(super) fn watch() {
     static ONCE: Once = Once::new();
     if cfg!(test) { return; }
     ONCE.call_once(|| {
         static CHANGED: AtomicBool = AtomicBool::new(false);
         CHANGED.store(refresh().is_some_and(|r| r.changed), Relaxed);
-        std::thread::spawn(|| loop {
+        // Builder: `thread::spawn` panics when Windows has no memory for a thread
+        let _ = std::thread::Builder::new().spawn(|| loop {
             // posted from here: `broadcast` reads the palette, which must not happen inside the first call
             if CHANGED.swap(false, Relaxed) {
-                super::broadcast();
+                crate::style::broadcast();
             }
             std::thread::sleep(Duration::from_secs(2));
-            if super::style() == Style::Caelestia || super::caelestia() {
+            if crate::style::style() == Style::Caelestia || crate::style::caelestia() {
                 CHANGED.store(refresh().is_some_and(|r| r.changed), Relaxed);
             }
         });
@@ -79,18 +44,20 @@ pub struct Scheme {
 pub fn refresh() -> Option<Scheme> {
     static BUSY: Mutex<()> = Mutex::new(());
     let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: GDI+ and SystemParametersInfoW get buffers and handles owned here
-    let path = unsafe { wallpaper() }?;
+    let (path, modified) = crate::wallpaper::stamp();
+    let path = path?;
     let meta = std::fs::metadata(&path).ok()?;
     let mode = caelestia_ini::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| caelestia_ini::value(&t, "mode"));
     let chosen = match mode.as_deref() { Some("light") => Some(true), Some("dark") => Some(false), _ => None };
-    let stamp = format!("{}|{}|{:?}|{chosen:?}|m3", path.display(), meta.len(), meta.modified().ok());
+    let stamp = format!("{}|{}|{:?}|{chosen:?}|m3", path.display(), meta.len(), modified);
     let seen = env_file("LOCALAPPDATA", STAMP)?;
     let file = env_file("LOCALAPPDATA", COLORS)?;
     if file.is_file() && std::fs::read_to_string(&seen).is_ok_and(|s| s == stamp) {
         return Some(Scheme { stamp, light: is_light(read_colors()[0]), changed: false });
     }
-    let pixels = unsafe { sample(&path) }?;
+    // GDI+ cannot read every picture (WebP): Windows' own decoded copy then stands in
+    // SAFETY: GDI+ gets buffers and handles owned here
+    let pixels = unsafe { sample(&path).or_else(|| sample(&env_file("APPDATA", r"Microsoft\Windows\Themes\TranscodedWallpaper")?)) }?;
     let (light, colors) = palette(&pixels, chosen);
     let names = ["bg", "line", "hover", "active", "accent", "text", "dim"];
     let text: String = names.iter().zip(colors).map(|(n, c)| format!("{n}={c:06X}\n")).collect();
@@ -98,17 +65,6 @@ pub fn refresh() -> Option<Scheme> {
     let _ = write_atomic_bytes(&seen, stamp.as_bytes());
     invalidate();
     Some(Scheme { stamp, light, changed: true })
-}
-
-unsafe fn wallpaper() -> Option<PathBuf> {
-    let mut buf = [0u16; 1024];
-    unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, buf.len() as u32, buf.as_mut_ptr().cast(), 0) };
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    let path = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
-    if n > 0 && path.is_file() {
-        return Some(path);
-    }
-    env_file("APPDATA", r"Microsoft\Windows\Themes\TranscodedWallpaper").filter(|p| p.is_file())
 }
 
 /// The picture shrunk to 64 x 64, as 0xAARRGGBB.
@@ -123,22 +79,27 @@ unsafe fn sample(path: &Path) -> Option<Vec<u32>> {
             gp::GdiplusStartup(&mut token, &input, null_mut());
         });
         let mut source: *mut gp::GpBitmap = null_mut();
-        if gp::GdipCreateBitmapFromFile(name.as_ptr(), &mut source) != 0 {
+        if gp::GdipCreateBitmapFromFile(name.as_ptr(), &mut source) != 0 || source.is_null() {
             return None;
         }
         let mut small: *mut gp::GpBitmap = null_mut();
         let mut g: *mut gp::GpGraphics = null_mut();
-        gp::GdipCreateBitmapFromScan0(64, 64, 0, ARGB32, null(), &mut small);
-        gp::GdipGetImageGraphicsContext(small.cast(), &mut g);
-        let drawn = gp::GdipDrawImageRectI(g, source.cast(), 0, 0, 64, 64) == 0;
         let mut pixels = vec![0u32; 64 * 64];
-        for (i, p) in pixels.iter_mut().enumerate() {
-            gp::GdipBitmapGetPixel(small, (i % 64) as i32, (i / 64) as i32, p);
+        // && stops at the first failure, so a null bitmap or graphics is never passed on
+        let read = gp::GdipCreateBitmapFromScan0(64, 64, 0, ARGB32, null(), &mut small) == 0
+            && !small.is_null()
+            && gp::GdipGetImageGraphicsContext(small.cast(), &mut g) == 0
+            && !g.is_null()
+            && gp::GdipDrawImageRectI(g, source.cast(), 0, 0, 64, 64) == 0
+            && pixels.iter_mut().enumerate().all(|(i, p)| gp::GdipBitmapGetPixel(small, (i % 64) as i32, (i / 64) as i32, p) == 0);
+        if !g.is_null() {
+            gp::GdipDeleteGraphics(g);
         }
-        gp::GdipDeleteGraphics(g);
-        gp::GdipDisposeImage(small.cast());
+        if !small.is_null() {
+            gp::GdipDisposeImage(small.cast());
+        }
         gp::GdipDisposeImage(source.cast());
-        drawn.then_some(pixels)
+        read.then_some(pixels)
     }
 }
 

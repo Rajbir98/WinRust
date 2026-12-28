@@ -133,6 +133,7 @@ mod bar_click;
 mod bar_proc;
 mod bar_timer;
 mod bar_input;
+mod menu_dismiss; // dismissing foreign tray menus on empty bar clicks (#4209)
 mod bar_wheel;
 mod startup;
 mod start_program; // the program Start opens instead of ours
@@ -187,7 +188,7 @@ use windows_sys::Win32::{
     },
     NetworkManagement::WiFi::*,
     System::{
-        LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+        LibraryLoader::{GetModuleHandleW, GetProcAddress},
         Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
         SystemInformation::{GetLocalTime, GetSystemTime, GetTickCount64},
         Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess},
@@ -232,10 +233,6 @@ const WINX_KEYS: [&str; 22] = ["b", "f", "o", "v", "y", "m", "w", "k", "g", "i",
 fn main() {
     winrust_common::launch::trust_env();
     winrust_common::crash::log_panics("topbar");
-    if std::env::args().nth(1).is_some_and(|a| a == "--caelestia-restore") {
-        frame::restore();
-        return;
-    }
     #[cfg(feature = "notify-preview")]
     if std::env::args().nth(1).is_some_and(|a| a == "--notify-preview" || a == "--export-v4" || a == "--export-v5" || a == "--bench-v5")
         || std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase().contains("notify-preview"))).unwrap_or(false)

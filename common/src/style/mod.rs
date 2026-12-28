@@ -12,6 +12,7 @@ pub mod atmos;
 mod bar;
 mod cache;
 mod corners;
+mod dwm;
 mod font_probe;
 mod fonts;
 mod glass;
@@ -36,6 +37,7 @@ pub use bar::{
     try_set_icon_size, try_set_side, try_set_start_left,
 };
 pub use corners::{CORNERS, Corners, corners, try_set_corners};
+pub use dwm::{dark_title_bar_attr, set_dark_title_bar};
 pub use font_probe::icon_face_for;
 pub use fonts::{
     custom_ui_font, icon_face, load_private_fonts, mac_face, sans_face,
@@ -171,7 +173,7 @@ impl Style {
     }
     /// Dark text on a light background.
     pub fn light(self) -> bool {
-        matches!(self, Style::Road | Style::Win98 | Style::Win11Light | Style::Sakura) || (self == Style::Mac && mac_light()) || (self == Style::Caelestia && wallpaper::light())
+        matches!(self, Style::Road | Style::Win98 | Style::Win11Light | Style::Sakura) || (self == Style::Mac && mac_light()) || (self == Style::Caelestia && scheme::light())
     }
 }
 
@@ -207,7 +209,7 @@ fn reload_manual_style() {
 }
 
 pub mod caelestia_ini;
-pub mod wallpaper;
+pub mod scheme;
 
 /// The Caelestia bar, frame and colours are on.
 pub fn caelestia() -> bool {
